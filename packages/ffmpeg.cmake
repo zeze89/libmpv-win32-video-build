@@ -159,6 +159,8 @@ ExternalProject_Add(ffmpeg
         --enable-decoder=ass
         --enable-decoder=dvbsub
         --enable-decoder=dvdsub
+        # pgssub: Blu-ray resim altyazisi (hdmv_pgs_subtitle), Nightmare TV 2.3.7.
+        --enable-decoder=pgssub
         --enable-decoder=srt
         --enable-decoder=stl
         --enable-decoder=subrip

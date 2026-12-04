@@ -99,7 +99,8 @@ jobs:
           fi
           grep -q -- "--enable-decoder=ccaption" packages/ffmpeg.cmake \
             || { echo "packages/ffmpeg.cmake is missing decoder ccaption"; exit 1; }
-          echo "filter whitelist: all 21 present, ccaption decoder present"
+          grep -q -- "--enable-decoder=pgssub" packages/ffmpeg.cmake \n            || { echo "packages/ffmpeg.cmake is missing decoder pgssub"; exit 1; }
+          echo "filter whitelist: all 21 present, ccaption and pgssub decoders present"
 
       - name: Loading clang sysroot cache
         uses: actions/cache/restore@main
