@@ -179,7 +179,7 @@ jobs:
           # the pinned commit so the patch step applies cleanly again.
           for f in packages/*.cmake; do
             pkg=$(basename $f .cmake)
-            pin=$(grep -oE "GIT_TAG +[0-9a-f]{40}" $f | head -1 | awk '{print $2}')
+            pin=$(grep -oE "GIT_TAG +[0-9a-f]{40}" $f | head -1 | awk '{print $2}' || true)
             if [ -n "$pin" ] && [ -d src_packages/$pkg/.git ]; then
               git -C src_packages/$pkg reset --hard -q $pin && echo "pinned $pkg -> $pin" || echo "pin reset failed: $pkg"
             fi
