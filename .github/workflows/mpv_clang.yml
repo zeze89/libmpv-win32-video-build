@@ -4,6 +4,11 @@ defaults:
     shell: bash
 
 on:
+  # win-v8-qp candidate: Actions caches are branch scoped, so a run on this
+  # branch cannot see the win-v8-t1 caches. A run for a (never merged) draft
+  # pull request into win-v8 can restore the base branch's caches.
+  pull_request:
+    branches: [win-v8]
   workflow_dispatch:
     inputs:
       command:
@@ -66,7 +71,7 @@ jobs:
 
       - uses: actions/checkout@main
         with:
-          ref: ${{ github.ref_name }}  # Nightmare TV: calistirilan dal (win-v4); master eski taban
+          ref: win-v8-qp  # candidate branch (pull_request runs have a merge ref)
 
       # Nightmare TV: the filter whitelist must survive a rebranch.
       #
@@ -142,7 +147,7 @@ jobs:
       - name: Building mpv
         id: build_mpv_step
         env:
-          MPV_TARBALL: ${{ github.event.inputs.mpv_tarball }}
+          MPV_TARBALL: ${{ github.event.inputs.mpv_tarball || 'false' }}
         run: |
           # win-v8-qp candidate: NO `ninja update`. The caches restored above
           # are the ones saved by run 47451621443 (win-v8-t1, shipped DLL
@@ -247,7 +252,7 @@ jobs:
     steps:
       - uses: actions/checkout@main
         with:
-          ref: ${{ github.ref_name }}
+          ref: win-v8-qp
 
       - name: Shipped DLL (run 47451621443, must be 91276d2f)
         run: |
