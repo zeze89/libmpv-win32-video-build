@@ -152,16 +152,29 @@ jobs:
           # win-v8-qp candidate: NO `ninja update`. The caches restored above
           # are the ones saved by run 47451621443 (win-v8-t1, shipped DLL
           # 91276d2f), so every dependency stays at the exact revision it
-          # had there. Only ffmpeg and mpv are rebuilt, because their patch
-          # sets changed: drop their step stamps from patch onward.
+          # had there. ffmpeg and mpv stamps are dropped so they always
+          # rebuild with the new patch sets.
           for pkg in ffmpeg mpv; do
             for d in $(find build_$BIT -type d -name "$pkg-stamp"); do
               echo "invalidating $d"
               rm -f "$d/$pkg-patch" "$d/$pkg-configure" "$d/$pkg-build" "$d/$pkg-install" "$d/$pkg-done" "$d/$pkg-postremovebuild" "$d/$pkg-strip-binary" "$d/$pkg-copy-binary" "$d/$pkg-copy-package-dir" "$d/$pkg-force-meson-configure"
             done
           done
+          # `ninja update` = per package: git am --abort, git fetch, then
+          # reset_head.sh (reset to the upstream ref @{u}). The fetch is the
+          # only part that moves revisions. Run the same steps WITHOUT the
+          # fetch: @{u} is then the ref fetched by run 47451621443, i.e. the
+          # exact revision the shipped DLL was built from, and the patch
+          # steps get a clean tree to re-apply onto (run 48029662515 failed
+          # without this reset).
           for r in src_packages/*/; do
-            [ -d "$r/.git" ] && echo "rev $(basename $r) $(git -C $r rev-parse HEAD 2>/dev/null)"
+            git -C "$r" am --abort 2>/dev/null || true
+          done
+          for s in build_$BIT/packages/*-prefix/src/*-stamp/reset_head.sh; do
+            bash "$s" || echo "reset_head failed: $s"
+          done
+          for r in src_packages/*/; do
+            [ -d "$r/.git" ] && echo "rev $(basename $r) head=$(git -C $r rev-parse HEAD 2>/dev/null) upstream=$(git -C $r rev-parse @{u} 2>/dev/null)"
           done
           $MPV_TARBALL && ninja -C build_$BIT mpv-release || ninja -C build_$BIT mpv
           $MPV_TARBALL && echo "mpv_ver=$(cat build_$BIT/packages/mpv-release-prefix/VERSION)" >> $GITHUB_OUTPUT || echo "mpv_ver=UNKNOWN" >> $GITHUB_OUTPUT
