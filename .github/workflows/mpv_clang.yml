@@ -4,6 +4,11 @@ defaults:
     shell: bash
 
 on:
+  # win-v8-qp candidate: Actions caches are branch scoped, so a run on this
+  # branch cannot see the win-v8-t1 caches. A run for a (never merged) draft
+  # pull request into win-v8 can restore the base branch's caches.
+  pull_request:
+    branches: [win-v8]
   workflow_dispatch:
     inputs:
       command:
@@ -66,7 +71,7 @@ jobs:
 
       - uses: actions/checkout@main
         with:
-          ref: ${{ github.ref_name }}  # Nightmare TV: calistirilan dal (win-v4); master eski taban
+          ref: win-v8-qp  # candidate branch (pull_request runs have a merge ref)
 
       # Nightmare TV: the filter whitelist must survive a rebranch.
       #
@@ -142,9 +147,46 @@ jobs:
       - name: Building mpv
         id: build_mpv_step
         env:
-          MPV_TARBALL: ${{ github.event.inputs.mpv_tarball }}
+          MPV_TARBALL: ${{ github.event.inputs.mpv_tarball || 'false' }}
         run: |
-          ninja -C build_$BIT update
+          # win-v8-qp candidate: NO `ninja update`. The caches restored above
+          # are the ones saved by run 47451621443 (win-v8-t1, shipped DLL
+          # 91276d2f), so every dependency stays at the exact revision it
+          # had there. ffmpeg and mpv stamps are dropped so they always
+          # rebuild with the new patch sets.
+          for pkg in ffmpeg mpv; do
+            for d in $(find build_$BIT -type d -name "$pkg-stamp"); do
+              echo "invalidating $d"
+              rm -f "$d/$pkg-patch" "$d/$pkg-configure" "$d/$pkg-build" "$d/$pkg-install" "$d/$pkg-done" "$d/$pkg-postremovebuild" "$d/$pkg-strip-binary" "$d/$pkg-copy-binary" "$d/$pkg-copy-package-dir" "$d/$pkg-force-meson-configure"
+            done
+          done
+          # `ninja update` = per package: git am --abort, git fetch, then
+          # reset_head.sh (reset to the upstream ref @{u}). The fetch is the
+          # only part that moves revisions. Run the same steps WITHOUT the
+          # fetch: @{u} is then the ref fetched by run 47451621443, i.e. the
+          # exact revision the shipped DLL was built from, and the patch
+          # steps get a clean tree to re-apply onto (run 48029662515 failed
+          # without this reset).
+          for r in src_packages/*/; do
+            git -C "$r" am --abort 2>/dev/null || true
+          done
+          for s in build_$BIT/packages/*-prefix/src/*-stamp/reset_head.sh; do
+            bash "$s" || echo "reset_head failed: $s"
+          done
+          # Packages pinned to a commit hash have no upstream; reset_head.sh
+          # keeps their HEAD, which still holds the previous git am commits
+          # (spirv-cross failed this way in run 48030195725). Return them to
+          # the pinned commit so the patch step applies cleanly again.
+          for f in packages/*.cmake; do
+            pkg=$(basename $f .cmake)
+            pin=$(grep -oE "GIT_TAG +[0-9a-f]{40}" $f | head -1 | awk '{print $2}' || true)
+            if [ -n "$pin" ] && [ -d src_packages/$pkg/.git ]; then
+              git -C src_packages/$pkg reset --hard -q $pin && echo "pinned $pkg -> $pin" || echo "pin reset failed: $pkg"
+            fi
+          done
+          for r in src_packages/*/; do
+            [ -d "$r/.git" ] && echo "rev $(basename $r) head=$(git -C $r rev-parse HEAD 2>/dev/null) upstream=$(git -C $r rev-parse @{u} 2>/dev/null)"
+          done
           $MPV_TARBALL && ninja -C build_$BIT mpv-release || ninja -C build_$BIT mpv
           $MPV_TARBALL && echo "mpv_ver=$(cat build_$BIT/packages/mpv-release-prefix/VERSION)" >> $GITHUB_OUTPUT || echo "mpv_ver=UNKNOWN" >> $GITHUB_OUTPUT
 
@@ -153,6 +195,18 @@ jobs:
           mkdir -p release_$BIT
           ninja -C build_$BIT mpv-packaging; mv build_$BIT/mpv*.7z release_$BIT
           if [[ $BIT == x86_64_v3 ]]; then for dir in release_$BIT/mpv-*; do name=$(basename $dir); mv $dir $(dirname $dir)/${name/x86_64/x86_64-v3}; done; fi
+
+      - name: Candidate must carry the QP patches
+        run: |
+          git -C src_packages/ffmpeg log --oneline -2
+          git -C src_packages/mpv log --oneline -4
+          git -C src_packages/ffmpeg log -1 --format=%s | grep -q "export slice QP with a hwaccel"
+          git -C src_packages/ffmpeg rev-parse HEAD~1 | grep -q 705286a8a7a8f9118465b2bd83f99a6f066dcbbc
+          git -C src_packages/mpv log -1 --format=%s | grep -q "decoder-qp"
+          dev=$(ls release_$BIT/mpv-dev-*.7z | head -1)
+          mkdir -p dllcheck && 7z x -y -odllcheck "$dev" >/dev/null
+          grep -c "decoder-qp-frames" dllcheck/libmpv-2.dll
+          sha256sum dllcheck/libmpv-2.dll
 
       - name: Copying ffmpeg
         run: |
@@ -182,7 +236,7 @@ jobs:
       - name: Uploading ${{ matrix.bit }} build
         uses: actions/upload-artifact@master
         with:
-          name: mpv-${{ matrix.bit }}
+          name: libmpv-ADAY-win-v8-qp-${{ matrix.bit }}
           path: |
             release_${{ matrix.bit }}/mpv-${{ env.arch }}*
             release_${{ matrix.bit }}/mpv-dev-${{ env.arch }}*
@@ -204,194 +258,58 @@ jobs:
         run: |
           ninja -C build_$BIT cargo-clean
 
-      - name: Saving clang sysroot cache
-        uses: actions/cache/save@main
-        if: ${{ always() && matrix.bit == 'x86_64' }}
-        with:
-          path: |
-            clang_root
-          key: ${{ secrets.CACHE_VERSION }}-clang_root-${{ github.run_id }}
+  # win-v8-qp candidate: no cache saves (the shipped build's caches stay
+  # the newest), no release upload, no gist.
 
-      - name: Saving repository cache
-        uses: actions/cache/save@main
-        if: ${{ always() && matrix.bit == 'x86_64' }}
-        with:
-          path: src_packages
-          key: ${{ secrets.CACHE_VERSION }}-repository-${{ github.run_id }}
-
-      - name: Saving ${{ matrix.bit }} toolchain cache
-        uses: actions/cache/save@main
-        if: always()
-        with:
-          path: |
-            build_${{ matrix.bit }}
-          key: ${{ secrets.CACHE_VERSION }}-clang-${{ matrix.bit }}_toolchain-${{ github.run_id }}
-
-      - name: Saving release_${{ matrix.bit }} cache
-        uses: actions/cache/save@main
-        with:
-          path: release_${{ matrix.bit }}
-          key: ${{ secrets.CACHE_VERSION }}-release_${{ matrix.bit }}-${{ github.run_id }}
-
-  release:
-    name: Upload releases
-    runs-on: ubuntu-latest
+  esdegerlik:
+    name: Picture equivalence (shipped win-v8-t1 vs candidate)
+    runs-on: windows-latest
     needs: build_mpv
+    permissions:
+      actions: read
+      contents: read
     env:
       GH_TOKEN: ${{ github.token }}
-      CURL_RETRIES: "--connect-timeout 60 --retry 999 --retry-delay 5 --retry-all-errors"
-      release_i686_key: ${{ secrets.CACHE_VERSION }}-release_i686-${{ github.run_id }}
-      release_x86_64_key: ${{ secrets.CACHE_VERSION }}-release_x86_64-${{ github.run_id }}
-      release_x86_64_v3_key: ${{ secrets.CACHE_VERSION }}-release_x86_64_v3-${{ github.run_id }}
-    container:
-      image: docker://alpine:latest
-
+    defaults:
+      run:
+        shell: bash
     steps:
-      - name: Installing dependencies
-        shell: sh
-        run: |
-          apk add --update --no-cache bash git file openssh curl tar zstd jq
-          git config --global pull.rebase true
-          git config --global fetch.prune true
-          git config --global --add safe.directory $PWD
-
       - uses: actions/checkout@main
         with:
-          ref: ${{ github.ref_name }}  # Nightmare TV: calistirilan dal (win-v4); master eski taban
+          ref: win-v8-qp
 
-      - name: Loading release_i686 cache
-        uses: actions/cache/restore@main
+      - name: Shipped DLL (run 47451621443, must be 91276d2f)
+        run: |
+          gh run download 47451621443 -R ${{ github.repository }} -n mpv-x86_64 -D shipped_pkg
+          7z x -y -oshipped "$(ls shipped_pkg/mpv-dev-*.7z | head -1)" >/dev/null
+          sha256sum shipped/libmpv-2.dll
+          sha256sum shipped/libmpv-2.dll | grep -q ^91276d2f7edcb2f54c66f62bc55be7e78ae97772957e9ddd09c3cb215a40053c
+
+      - name: Candidate DLL
+        run: |
+          gh run download ${{ github.run_id }} -R ${{ github.repository }} -n libmpv-ADAY-win-v8-qp-x86_64 -D cand_pkg
+          7z x -y -ocand "$(ls cand_pkg/mpv-dev-*.7z | head -1)" >/dev/null
+          sha256sum cand/libmpv-2.dll
+
+      - name: Test clips
+        run: |
+          curl -sL -o ff.zip https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip
+          7z x -y -off ff.zip >/dev/null
+          FF=$(ls ff/*/bin/ffmpeg.exe)
+          mkdir -p clips
+          "$FF" -hide_banner -loglevel error -f lavfi -i "testsrc2=size=1920x1080:rate=25,noise=alls=20:allf=t" -t 4 -c:v libx264 -preset fast -crf 30 -x264-params slices=4 -pix_fmt yuv420p clips/h264_1080p_slices.mkv
+          "$FF" -hide_banner -loglevel error -f lavfi -i "testsrc2=size=1920x1080:rate=25,noise=alls=12:allf=t,interlace" -t 4 -c:v libx264 -preset fast -crf 26 -flags +ildct+ilme -x264-params interlaced=1:tff=1 -pix_fmt yuv420p clips/h264_1080i_mbaff.ts
+          "$FF" -hide_banner -loglevel error -f lavfi -i "mandelbrot=size=1280x720:rate=50" -t 4 -c:v libx264 -preset veryfast -b:v 1500k -bf 3 -pix_fmt yuv420p clips/h264_720p50_lowrate.ts
+          "$FF" -hide_banner -loglevel error -f lavfi -i "testsrc2=size=720x576:rate=25,noise=alls=10:allf=t" -t 4 -c:v mpeg2video -b:v 3M -flags +ildct+ilme clips/mpeg2_576i.ts
+          "$FF" -hide_banner -loglevel error -f lavfi -i "testsrc2=size=1280x720:rate=25,noise=alls=10:allf=t" -t 3 -c:v libx265 -preset fast -crf 30 -pix_fmt yuv420p clips/hevc_720p.mkv
+          ls -la clips
+
+      - name: Decode every frame through both DLLs and compare
+        run: python -I tools/esdegerlik.py shipped/libmpv-2.dll cand/libmpv-2.dll clips
+
+      - name: Upload proof
+        if: always()
+        uses: actions/upload-artifact@master
         with:
-          path: release_i686
-          key: ${{ env.release_i686_key }}
-
-      - name: Loading release_x86_64 cache
-        uses: actions/cache/restore@main
-        with:
-          path: release_x86_64
-          key: ${{ env.release_x86_64_key }}
-
-      - name: Loading release_x86_64_v3 cache
-        uses: actions/cache/restore@main
-        with:
-          path: release_x86_64_v3
-          key: ${{ env.release_x86_64_v3_key }}
-
-      - name: Moving archives
-        run: |
-          mkdir -p release
-          mv release_i686/* release_x86_64/* release_x86_64_v3/* release
-          du -ah release/*
-
-      - name: Uploading packages to Sourceforge
-        id: upload_packages_sf
-        if: ${{ github.event.inputs.sourceforge == 'true' }}
-        continue-on-error: true
-        env:
-          MPV_VER: ${{ needs.build_mpv.outputs.mpv_ver }}
-        run: |
-          mkdir -p /root/.ssh/
-          echo "${{ secrets.SF_PRIVATE_KEY }}" > sf_key
-          pubkey=$(cat <<END
-          frs.sourceforge.net ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOQD35Ujalhh+JJkPvMckDlhu4dS7WH6NsOJ15iGCJLC
-          END
-          )
-          echo $pubkey > /root/.ssh/known_hosts
-          chmod 400 sf_key
-          chmod -R 700 /root
-          sftp -i sf_key shinchiro@frs.sourceforge.net:/home/frs/project/mpv-player-windows <<END
-          put release/mpv-dev*           libmpv
-          put release/mpv-i686*          32bit
-          put release/mpv-x86_64-[!v3]*  64bit
-          put release/mpv-x86_64-v3*     64bit-v3
-          put release/mpv-$MPV_VER*      release
-          END
-
-      - name: Uploading packages to Github release
-        id: upload_packages_gh
-        if: ${{ github.event.inputs.github_release == 'true' && github.event.inputs.mpv_tarball == 'false' }}
-        continue-on-error: true
-        run: |
-          short_date=$(date "+%Y%m%d")
-          body=$(cat <<END
-          ![GitHub release (by tag)](https://img.shields.io/github/downloads/shinchiro/mpv-winbuild-cmake/$short_date/total?label=Downloads)
-
-          **Workflow run**: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID
-          END
-          )
-          id=$(curl -u shinchiro:$GH_TOKEN $CURL_RETRIES -s -X POST -H "Accept: application/vnd.github.v3+json" https://api.github.com/repos/shinchiro/mpv-winbuild-cmake/releases -d @- <<END | jq -r '.id'
-          {
-            "tag_name": "$short_date",
-            "name": "$short_date",
-            "body": "$(echo ${body//$'\n'/'\n'})"
-          }
-          END
-          )
-          for file in release/*.7z; do curl -u shinchiro:$GH_TOKEN $CURL_RETRIES -X POST -H "Accept: application/vnd.github.v3+json" -H "Content-Type: $(file -b --mime-type $file)" https://uploads.github.com/repos/shinchiro/mpv-winbuild-cmake/releases/$id/assets?name=$(basename $file) --data-binary @$file; done
-
-      - name: Pruning tags
-        continue-on-error: true
-        run: |
-          # Keep latest 30 tags/releases
-          git fetch --tags
-          tag_list=($(git tag | sort -r))
-          old=${tag_list[@]:30}
-          for tag in ${old[@]}; do
-            id=$(curl -u shinchiro:$GH_TOKEN $CURL_RETRIES -s -X GET -H "Accept: application/vnd.github.v3+json" https://api.github.com/repos/shinchiro/mpv-winbuild-cmake/releases/tags/$tag | jq -r '.id')
-            curl -u shinchiro:$GH_TOKEN $CURL_RETRIES -s -X DELETE -H "Accept: application/vnd.github.v3+json" https://api.github.com/repos/shinchiro/mpv-winbuild-cmake/releases/$id
-            git tag -d $tag
-          done
-          git push --tags --prune https://shinchiro:$GH_TOKEN@github.com/shinchiro/mpv-winbuild-cmake
-
-      - name: Delete releases cache
-        if: ${{ github.event.inputs.github_release == 'false' || steps.upload_packages_gh.outcome == 'success' }}
-        run: |
-          curl -u shinchiro:$GH_TOKEN $CURL_RETRIES -s -o /dev/null -X DELETE -H "Accept: application/vnd.github.v3+json" https://api.github.com/repos/shinchiro/mpv-winbuild-cmake/actions/caches?key=$release_i686_key
-          curl -u shinchiro:$GH_TOKEN $CURL_RETRIES -s -o /dev/null -X DELETE -H "Accept: application/vnd.github.v3+json" https://api.github.com/repos/shinchiro/mpv-winbuild-cmake/actions/caches?key=$release_x86_64_key
-          curl -u shinchiro:$GH_TOKEN $CURL_RETRIES -s -o /dev/null -X DELETE -H "Accept: application/vnd.github.v3+json" https://api.github.com/repos/shinchiro/mpv-winbuild-cmake/actions/caches?key=$release_x86_64_v3_key
-
-  call_workflow:
-    name: Run mpv_gcc
-    runs-on: ubuntu-latest
-    needs: build_mpv
-    env:
-      GH_TOKEN: ${{ github.token }}
-      GH_COMMAND: ${{ github.event.inputs.command }}
-    steps:
-      - name: Run mpv_gcc.yml
-        run: |
-          curl -u shinchiro:$GH_TOKEN -X POST -H "Accept: application/vnd.github.v3+json" https://api.github.com/repos/shinchiro/mpv-winbuild-cmake/actions/workflows/mpv_gcc.yml/dispatches -d @- <<EOF
-          {
-            "ref": "master",
-            "inputs": {
-              "sourceforge": "false",
-              "github_release": "true",
-              "mpv_tarball": "false",
-              "command": "$GH_COMMAND"
-            }
-          }
-          EOF
-
-  gist:
-    name: Gist
-    runs-on: ubuntu-latest
-    needs: build_mpv
-    if: ${{ always() }}
-    env:
-      GH_TOKEN: ${{ secrets.GIST_TOKEN }}
-      RUN_ID: ${{ github.run_id }}
-    steps:
-      - name: Setup git credentials
-        run: |
-          git config --global user.name "github-actions"
-          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
-
-      - name: Upload job logs to gist
-        run: |
-          url=$(curl -su shinchiro:$GH_TOKEN -X GET -H "Accept: application/vnd.github.v3+json" https://api.github.com/repos/shinchiro/mpv-winbuild-cmake/actions/runs/$RUN_ID/jobs | jq -r '.jobs[0] | .url')
-          curl -sLu shinchiro:$GH_TOKEN -X GET -H "Accept: application/vnd.github.v3+json" $url/logs -o mpv_log
-          git clone --depth 1 https://shinchiro:$GH_TOKEN@gist.github.com/90308c6632c9010d03b325c9ca6a4b6f job_log
-          cp -f mpv_log job_log/mpv_log
-          git -C job_log add .
-          git -C job_log commit --amend --no-edit
-          git -C job_log push -f https://shinchiro:$GH_TOKEN@gist.github.com/90308c6632c9010d03b325c9ca6a4b6f
+          name: esdegerlik-kaniti
+          path: esdegerlik_*.txt

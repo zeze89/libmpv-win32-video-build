@@ -1,0 +1,59 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: zeze89 <zz89842015@gmail.com>
+Date: Tue, 8 Dec 2026 12:20:40 +0300
+Subject: [PATCH] avcodec/h264dec: export slice QP with a hwaccel
+
+With a hwaccel the per-macroblock QP table read by VIDEO_ENC_PARAMS
+export is never filled, so the exported values were stale memory.
+When the caller asks for VIDEO_ENC_PARAMS, record each slice's QP for
+its macroblocks before handing the slice to the hwaccel.
+
+Measurement only: nothing changes unless export_side_data includes
+venc_params, and the hwaccel never reads this table, so the decoded
+picture is identical.
+---
+ libavcodec/h264dec.c | 21 +++++++++++++++++++++
+ 1 file changed, 21 insertions(+)
+
+diff --git a/libavcodec/h264dec.c b/libavcodec/h264dec.c
+index 7eef18d..159c74c 100644
+--- a/libavcodec/h264dec.c
++++ b/libavcodec/h264dec.c
+@@ -602,6 +602,25 @@ static int h264_attach_partitions(const H264Context *h, H264SliceContext *sl,
+     return idx;
+ }
+ 
++/* With a hwaccel the slices are never decoded here, so the per-macroblock
++ * QP table that VIDEO_ENC_PARAMS export reads is never filled. Record each
++ * slice's QP for the macroblocks from its first one onward; a later slice
++ * overwrites its own part. Called only when the caller asked for
++ * VIDEO_ENC_PARAMS. The hwaccel never reads this table, so decoding and the
++ * output picture are unchanged. */
++static void h264_hwaccel_slice_qp(H264Context *h, const H264SliceContext *sl)
++{
++    H264Picture *pic = h->cur_pic_ptr;
++    int x = sl->resync_mb_x, y;
++
++    if (!pic || !pic->qscale_table || x < 0 || sl->resync_mb_y < 0)
++        return;
++    for (y = sl->resync_mb_y; y < h->mb_height; y++, x = 0)
++        if (x < h->mb_width)
++            memset(pic->qscale_table + y * h->mb_stride + x, sl->qscale,
++                   h->mb_width - x);
++}
++
+ static int decode_nal_units(H264Context *h, AVBufferRef *buf_ref,
+                             const uint8_t *buf, int buf_size)
+ {
+@@ -719,6 +738,8 @@ static int decode_nal_units(H264Context *h, AVBufferRef *buf_ref,
+             max_slice_ctx = avctx->hwaccel ? 1 : h->nb_slice_ctx;
+             if (h->nb_slice_ctx_queued == max_slice_ctx) {
+                 if (h->avctx->hwaccel) {
++                    if (h->avctx->export_side_data & AV_CODEC_EXPORT_DATA_VIDEO_ENC_PARAMS)
++                        h264_hwaccel_slice_qp(h, h->slice_ctx);
+                     ret = FF_HW_CALL(avctx, decode_slice, nal->raw_data, nal->raw_size);
+                     h->nb_slice_ctx_queued = 0;
+                 } else
+-- 
+2.53.0.windows.3
+
