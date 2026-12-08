@@ -26,6 +26,11 @@ ExternalProject_Add(ffmpeg
     SOURCE_DIR ${SOURCE_LOCATION}
     GIT_TAG 705286a8a7a8f9118465b2bd83f99a6f066dcbbc  # win-v4: FFmpeg master 705286a (upstream tarifin yamalari master icin)
     UPDATE_COMMAND ""
+    # win-v8-qp (aday): h264 hwaccel slice QP export, only active with
+    # export_side_data=venc_params. Return to the pin first, the cached
+    # source tree may hold an earlier git am commit.
+    PATCH_COMMAND ${EXEC} git reset --hard -q 705286a8a7a8f9118465b2bd83f99a6f066dcbbc
+          COMMAND ${EXEC} git am --3way ${CMAKE_CURRENT_SOURCE_DIR}/ffmpeg-*.patch
     CONFIGURE_COMMAND ${EXEC} CONF=1 <SOURCE_DIR>/configure
         --cross-prefix=${TARGET_ARCH}-
         --prefix=${MINGW_INSTALL_PREFIX}

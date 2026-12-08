@@ -1,0 +1,170 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: zeze89 <zz89842015@gmail.com>
+Date: Tue, 8 Dec 2026 12:20:41 +0300
+Subject: [PATCH] player: add decoder-qp, decoder-qp-sum and decoder-qp-frames
+ properties
+
+Expose the average QP of decoded video frames when the decoder exports
+encoder parameters (vd-lavc-o=export_side_data=venc_params). The value
+is read from frame side data on the decoder output; the image is not
+touched, so decoding and rendering are unchanged. The properties are
+unavailable until such a frame has been decoded.
+---
+ filters/f_decoder_wrapper.c | 55 +++++++++++++++++++++++++++++++++++++
+ filters/f_decoder_wrapper.h |  5 ++++
+ player/command.c            | 21 ++++++++++++++
+ 3 files changed, 81 insertions(+)
+
+diff --git a/filters/f_decoder_wrapper.c b/filters/f_decoder_wrapper.c
+index 5e2e8d7..bbd7fbd 100644
+--- a/filters/f_decoder_wrapper.c
++++ b/filters/f_decoder_wrapper.c
+@@ -25,6 +25,8 @@
+ #include <libavutil/buffer.h>
+ #include <libavutil/common.h>
+ #include <libavutil/rational.h>
++#include <libavutil/frame.h>
++#include <libavutil/video_enc_params.h>
+ 
+ #include "options/options.h"
+ #include "common/msg.h"
+@@ -44,6 +46,7 @@
+ #include "audio/aframe.h"
+ #include "video/out/vo.h"
+ #include "video/csputils.h"
++#include "video/mp_image.h"
+ 
+ #include "demux/stheader.h"
+ 
+@@ -232,6 +235,11 @@ struct priv {
+     bool pts_reset;
+     int attempt_framedrops; // try dropping this many frames
+     int dropped_frames; // total frames _probably_ dropped
++    // Average QP of decoded frames that carry encoder parameters (exported
++    // only with vd-lavc-o=export_side_data=venc_params). Read only.
++    double qp_last;
++    double qp_sum;
++    int64_t qp_frames;
+ };
+ 
+ static int decoder_list_help(struct mp_log *log, const m_option_t *opt,
+@@ -501,6 +509,46 @@ void mp_decoder_wrapper_set_frame_drops(struct mp_decoder_wrapper *d, int num)
+     mp_mutex_unlock(&p->cache_lock);
+ }
+ 
++bool mp_decoder_wrapper_get_qp(struct mp_decoder_wrapper *d, double *last,
++                               double *sum, int64_t *frames)
++{
++    struct priv *p = d->f->priv;
++    mp_mutex_lock(&p->cache_lock);
++    bool res = p->qp_frames > 0;
++    *last = p->qp_last;
++    *sum = p->qp_sum;
++    *frames = p->qp_frames;
++    mp_mutex_unlock(&p->cache_lock);
++    return res;
++}
++
++// Mean QP of one frame from its encoder parameters, or -1 if it has none.
++// Only reads side data; the image itself is not touched.
++static double frame_avg_qp(struct mp_frame frame)
++{
++    if (frame.type != MP_FRAME_VIDEO)
++        return -1;
++    struct mp_image *mpi = frame.data;
++    for (int n = 0; n < mpi->num_ff_side_data; n++) {
++        struct mp_ff_side_data *sd = &mpi->ff_side_data[n];
++        if (sd->type != AV_FRAME_DATA_VIDEO_ENC_PARAMS || !sd->buf ||
++            sd->buf->size < sizeof(AVVideoEncParams))
++            continue;
++        AVVideoEncParams *par = (AVVideoEncParams *)sd->buf->data;
++        if (!par->nb_blocks)
++            return par->qp;
++        if (par->block_size < sizeof(AVVideoBlockParams) ||
++            par->blocks_offset + (size_t)par->nb_blocks * par->block_size >
++                sd->buf->size)
++            return -1;
++        int64_t delta = 0;
++        for (unsigned int i = 0; i < par->nb_blocks; i++)
++            delta += av_video_enc_params_block(par, i)->delta_qp;
++        return par->qp + delta / (double)par->nb_blocks;
++    }
++    return -1;
++}
++
+ int mp_decoder_wrapper_get_frames_dropped(struct mp_decoder_wrapper *d)
+ {
+     struct priv *p = d->f->priv;
+@@ -1022,7 +1070,14 @@ static void read_frame(struct priv *p)
+     if (!frame.type)
+         return;
+ 
++    double qp = frame_avg_qp(frame);
++
+     mp_mutex_lock(&p->cache_lock);
++    if (qp >= 0) {
++        p->qp_last = qp;
++        p->qp_sum += qp;
++        p->qp_frames += 1;
++    }
+     if (p->attached_picture && frame.type == MP_FRAME_VIDEO)
+         p->decoded_coverart = frame;
+     if (p->attempt_framedrops) {
+diff --git a/filters/f_decoder_wrapper.h b/filters/f_decoder_wrapper.h
+index a352dc0..a92aad6 100644
+--- a/filters/f_decoder_wrapper.h
++++ b/filters/f_decoder_wrapper.h
+@@ -47,6 +47,11 @@ struct mp_decoder_wrapper *mp_decoder_wrapper_create(struct mp_filter *parent,
+ void mp_decoder_wrapper_set_frame_drops(struct mp_decoder_wrapper *d, int num);
+ int mp_decoder_wrapper_get_frames_dropped(struct mp_decoder_wrapper *d);
+ 
++// Average QP of the last decoded frame, the sum over all frames and their
++// count. False until a frame with encoder parameters has been decoded.
++bool mp_decoder_wrapper_get_qp(struct mp_decoder_wrapper *d, double *last,
++                               double *sum, int64_t *frames);
++
+ double mp_decoder_wrapper_get_container_fps(struct mp_decoder_wrapper *d);
+ 
+ // Whether to prefer spdif wrapper over real decoders on next reinit.
+diff --git a/player/command.c b/player/command.c
+index 96bc06a..4902cbe 100644
+--- a/player/command.c
++++ b/player/command.c
+@@ -733,6 +733,24 @@ static int mp_property_frame_drop_dec(void *ctx, struct m_property *prop,
+                              mp_decoder_wrapper_get_frames_dropped(dec));
+ }
+ 
++static int mp_property_decoder_qp(void *ctx, struct m_property *prop,
++                                  int action, void *arg)
++{
++    MPContext *mpctx = ctx;
++    struct mp_decoder_wrapper *dec = mpctx->vo_chain && mpctx->vo_chain->track
++        ? mpctx->vo_chain->track->dec : NULL;
++    double last, sum;
++    int64_t frames;
++    if (!dec || !mp_decoder_wrapper_get_qp(dec, &last, &sum, &frames))
++        return M_PROPERTY_UNAVAILABLE;
++
++    if (strcmp(prop->name, "decoder-qp-sum") == 0)
++        return m_property_double_ro(action, arg, sum);
++    if (strcmp(prop->name, "decoder-qp-frames") == 0)
++        return m_property_int64_ro(action, arg, frames);
++    return m_property_double_ro(action, arg, last);
++}
++
+ static int mp_property_mistimed_frame_count(void *ctx, struct m_property *prop,
+                                             int action, void *arg)
+ {
+@@ -4370,6 +4388,9 @@ static const struct m_property mp_properties_base[] = {
+     {"display-width", mp_property_display_resolution},
+     {"display-height", mp_property_display_resolution},
+     {"decoder-frame-drop-count", mp_property_frame_drop_dec},
++    {"decoder-qp", mp_property_decoder_qp},
++    {"decoder-qp-sum", mp_property_decoder_qp},
++    {"decoder-qp-frames", mp_property_decoder_qp},
+     {"frame-drop-count", mp_property_frame_drop_vo},
+     {"vo-delayed-frame-count", mp_property_vo_delayed_frame_count},
+     {"percent-pos", mp_property_percent_pos},
+-- 
+2.53.0.windows.3
+
