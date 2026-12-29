@@ -99,7 +99,14 @@ jobs:
           fi
           grep -q -- "--enable-decoder=ccaption" packages/ffmpeg.cmake \
             || { echo "packages/ffmpeg.cmake is missing decoder ccaption"; exit 1; }
-          grep -q -- "--enable-decoder=pgssub" packages/ffmpeg.cmake \n            || { echo "packages/ffmpeg.cmake is missing decoder pgssub"; exit 1; }
+          grep -q -- "--enable-decoder=pgssub" packages/ffmpeg.cmake \
+            || { echo "packages/ffmpeg.cmake is missing decoder pgssub"; exit 1; }
+          for d in truehd mlp adpcm_ms adpcm_ima_wav adpcm_ima_qt amrnb amrwb dvvideo vc1; do
+            grep -qE -- "--enable-decoder=$d$" packages/ffmpeg.cmake \
+              || { echo "packages/ffmpeg.cmake is missing decoder $d"; exit 1; }
+          done
+          grep -qE -- "--enable-parser=mlp$" packages/ffmpeg.cmake \
+            || { echo "packages/ffmpeg.cmake is missing parser mlp"; exit 1; }
           echo "filter whitelist: all 21 present, ccaption and pgssub decoders present"
 
       - name: Loading clang sysroot cache
@@ -235,6 +242,7 @@ jobs:
 
   release:
     name: Upload releases
+    if: false  # Nightmare TV: upstream deposuna yazar, bizde gereksiz
     runs-on: ubuntu-latest
     needs: build_mpv
     env:
@@ -352,6 +360,7 @@ jobs:
 
   call_workflow:
     name: Run mpv_gcc
+    if: false
     runs-on: ubuntu-latest
     needs: build_mpv
     env:
@@ -376,7 +385,7 @@ jobs:
     name: Gist
     runs-on: ubuntu-latest
     needs: build_mpv
-    if: ${{ always() }}
+    if: false
     env:
       GH_TOKEN: ${{ secrets.GIST_TOKEN }}
       RUN_ID: ${{ github.run_id }}

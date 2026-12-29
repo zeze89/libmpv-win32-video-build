@@ -154,6 +154,18 @@ ExternalProject_Add(ffmpeg
         --enable-decoder=pcm*
         --enable-decoder=dsd*
         --enable-decoder=dca
+        # win-v9 (2026-12-29): kendi arsivindeki dosyalar. TrueHD/MLP olmadan
+        # Blu-ray kaynakli filmler SESSIZ oynuyordu (demuxer vardi, cozucu yoktu).
+        # Android motoruyla ayni liste. Hepsi FFmpeg'in kendi kodu, LGPL.
+        --enable-decoder=truehd
+        --enable-decoder=mlp
+        --enable-decoder=adpcm_ms
+        --enable-decoder=adpcm_ima_wav
+        --enable-decoder=adpcm_ima_qt
+        --enable-decoder=amrnb
+        --enable-decoder=amrwb
+        --enable-decoder=dvvideo
+        --enable-decoder=vc1
 
         --enable-decoder=ssa
         --enable-decoder=ass
@@ -233,6 +245,7 @@ ExternalProject_Add(ffmpeg
         --enable-demuxer=xwma
         --enable-demuxer=dsf
         --enable-demuxer=truehd
+        --enable-demuxer=dv
         --enable-demuxer=dts
         --enable-demuxer=dtshd
 
@@ -260,6 +273,8 @@ ExternalProject_Add(ffmpeg
         --enable-parser=tak
         --enable-parser=vorbis
         --enable-parser=dca
+        --enable-parser=mlp
+        --enable-parser=vc1
 
         --enable-filter=overlay
         --enable-filter=equalizer
